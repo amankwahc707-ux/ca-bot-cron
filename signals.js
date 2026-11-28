@@ -476,7 +476,6 @@ if (!candlesByTf["5m"] || !candlesByTf["1h"] || !candlesByTf["4h"]) return null;
 // ═══════════════════════════════════════════════════════════════
 // 🆕 TIC UPGRADE 1: BTC CORRELATION FILTER
 // ═══════════════════════════════════════════════════════════════
-const btcData = STATE.coins["BTC"];
 if (btcData && meta?.coin !== "BTC" && meta?.assetClass === "CRYPTO") {
 const btcTrend = btcData.trend?.["1h"]?.trend;
 const btcSignal = btcData.signal;
