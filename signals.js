@@ -389,6 +389,78 @@ function checkFastTrigger(T, price, a5, volR, rsi5, rsi1, meta) {
   }
   return null;
 }
+// ═══════════════════════════════════════════════════════════════
+// 🆕 TIC UPGRADE 3: MARKET STRUCTURE (BOS/CHoCH) DETECTION
+// ═══════════════════════════════════════════════════════════════
+function detectMarketStructure(candles) {
+if (!candles || candles.length < 20) return { bos: null, choch: null, structure: "UNKNOWN" };
+
+const swings = [];
+for (let i = 2; i < candles.length - 2; i++) {
+const c = candles[i];
+const prev = candles[i-1], prev2 = candles[i-2];
+const next = candles[i+1], next2 = candles[i+2];
+
+if (c.h > prev.h && c.h > prev2.h && c.h > next.h && c.h > next2.h) {
+swings.push({ type: "HIGH", price: c.h, index: i });
+}
+if (c.l < prev.l && c.l < prev2.l && c.l < next.l && c.l < next2.l) {
+swings.push({ type: "LOW", price: c.l, index: i });
+}
+}
+
+if (swings.length < 4) return { bos: null, choch: null, structure: "UNKNOWN" };
+
+const recent = swings.slice(-4);
+const lastHigh = recent.filter(s => s.type === "HIGH").slice(-1)[0];
+const lastLow = recent.filter(s => s.type === "LOW").slice(-1)[0];
+const currentPrice = candles[candles.length - 1].c;
+
+let bos = null, choch = null, structure = "RANGING";
+
+if (lastHigh && currentPrice > lastHigh.price) {
+bos = "BULLISH_BOS";
+structure = "UPTREND";
+} else if (lastLow && currentPrice < lastLow.price) {
+bos = "BEARISH_BOS";
+structure = "DOWNTREND";
+}
+
+const prevHigh = recent.filter(s => s.type === "HIGH").slice(-2, -1)[0];
+const prevLow = recent.filter(s => s.type === "LOW").slice(-2, -1)[0];
+
+if (prevHigh && currentPrice < prevHigh.price && structure === "UPTREND") {
+choch = "BEARISH_CHOCH";
+structure = "REVERSAL_DOWN";
+} else if (prevLow && currentPrice > prevLow.price && structure === "DOWNTREND") {
+choch = "BULLISH_CHOCH";
+structure = "REVERSAL_UP";
+}
+
+return { bos, choch, structure, lastHigh: lastHigh?.price, lastLow: lastLow?.price };
+}
+// ═══════════════════════════════════════════════════════════════
+// 🆕 TIC UPGRADE 4: FAIR VALUE GAP (FVG) DETECTION
+// ═══════════════════════════════════════════════════════════════
+function detectFVG(candles) {
+if (!candles || candles.length < 5) return { bullishFVG: null, bearishFVG: null };
+
+const last = candles[candles.length - 1];
+const prev = candles[candles.length - 2];
+const prev2 = candles[candles.length - 3];
+
+let bullishFVG = null, bearishFVG = null;
+
+if (prev2.h < prev.l && last.l > prev2.h) {
+bullishFVG = { top: prev.l, bottom: prev2.h, filled: false };
+}
+
+if (prev2.l > prev.h && last.h < prev2.l) {
+bearishFVG = { top: prev2.l, bottom: prev.h, filled: false };
+}
+
+return { bullishFVG, bearishFVG };
+}
 // ═══ MAIN SIGNAL ENGINE ═══
 function signalFrom(candlesByTf, livePrice, meta = null) {
   const _hourUTC = new Date().getUTCHours();
@@ -397,9 +469,31 @@ function signalFrom(candlesByTf, livePrice, meta = null) {
     return { signal: "NEUTRAL", confidence: "LOW", score: 0, price: livePrice, why: "🕒 Low-liquidity hour (2-4am UTC)", gatesPassed: 0, gatesTotal: 13 };
   }
   if (window.macroEventSoon) {
-    return { signal: "NEUTRAL", confidence: "LOW", score: 0, price: livePrice, why: "⚠️ Macro event approaching", gatesPassed: 0, gatesTotal: 13 };
-  }
-  if (!candlesByTf["5m"] || !candlesByTf["1h"] || !candlesByTf["4h"]) return null;
+return { signal: "NEUTRAL", confidence: "LOW", score: 0, price: livePrice, why: "⚠️ High-impact macro event approaching. Bot is protecting capital.", gatesPassed: 0, gatesTotal: 13 };
+}
+if (!candlesByTf["5m"] || !candlesByTf["1h"] || !candlesByTf["4h"]) return null;
+
+// ═══════════════════════════════════════════════════════════════
+// 🆕 TIC UPGRADE 1: BTC CORRELATION FILTER
+// ═══════════════════════════════════════════════════════════════
+const btcData = STATE.coins["BTC"];
+if (btcData && meta?.coin !== "BTC" && meta?.assetClass === "CRYPTO") {
+const btcTrend = btcData.trend?.["1h"]?.trend;
+const btcSignal = btcData.signal;
+const btcRsi = btcData.trend?.["1h"]?.rsi;
+
+if (btcTrend === "DOWN" && btcSignal === "SELL") {
+return { signal: "NEUTRAL", confidence: "LOW", score: 0, price: livePrice, atr: 0,
+why: `🚫 BTC correlation block: BTC is ${btcTrend} with SELL signal. Alts will follow.`,
+gatesPassed: 0, gatesTotal: 13, trend: {} };
+}
+
+if (btcRsi && btcRsi > 75 && btcTrend === "FLAT") {
+return { signal: "NEUTRAL", confidence: "LOW", score: 0, price: livePrice, atr: 0,
+why: `🚫 BTC overbought (${btcRsi.toFixed(0)}) and losing momentum. Wait for pullback.`,
+gatesPassed: 0, gatesTotal: 13, trend: {} };
+}
+}
   const mode = MODES[STATE.mode] || MODES.MEDIUM;
   const T = {};
   for (const iv of ["5m","15m","1h","4h","1d"]) {
@@ -407,10 +501,30 @@ function signalFrom(candlesByTf, livePrice, meta = null) {
     const t = tf(candlesByTf[iv], livePrice);
     if (t) { t.trend = trendOf(t); T[iv] = t; }
   }
-  if (!T["5m"] || !T["1h"] || !T["4h"]) return null;
-  const price = T["5m"].price;
-  if (!price || price <= 0) return null;
-  const a5 = T["5m"].atr || 0;
+ if (!T["5m"] || !T["1h"] || !T["4h"]) return null;
+
+// 🆕 TIC UPGRADE 3: MARKET STRUCTURE CHECK
+const ms1h = detectMarketStructure(T["1h"].candles);
+const ms4h = detectMarketStructure(T["4h"].candles);
+
+if (ms1h.structure === "DOWNTREND" || ms1h.choch === "BEARISH_CHOCH") {
+window._structureBearish1h = true;
+} else {
+window._structureBearish1h = false;
+}
+
+const structureConfirm = (ms4h.structure === "UPTREND" || ms4h.bos === "BULLISH_BOS");
+
+const price = closedCandle.c;  // ← closed close, not live price
+const livePriceForDisplay = T["5m"].price;  // keep live price for display only
+if (!price || price <= 0) return null;
+const a5 = T["5m"].atr || 0;
+
+// 🆕 TIC UPGRADE 4: FVG Check - Enter at institutional zones
+const fvg = detectFVG(T["5m"].candles);
+const atBullishFVG = fvg.bullishFVG && price >= fvg.bullishFVG.bottom && price <= fvg.bullishFVG.top;
+const atBearishFVG = fvg.bearishFVG && price >= fvg.bearishFVG.bottom && price <= fvg.bearishFVG.top;
+const fvgBonus = atBullishFVG ? 2 : atBearishFVG ? 2 : 0;
   if (T["1h"]?.e50 && a5 > 0) {
     const distFromEma1h = Math.abs(price - T["1h"].e50) / a5;
     if (distFromEma1h > 2.5) {
@@ -421,8 +535,33 @@ function signalFrom(candlesByTf, livePrice, meta = null) {
   const isCrypto = meta?.assetClass === "CRYPTO";
   const volPct = a5 / price;
   if (volPct < 0.0002) return { signal: "NEUTRAL", confidence: "LOW", score: 0, price, atr: a5, why: "Market too quiet", gatesPassed: 0, gatesTotal: 14, trend: T };
-  if (volPct > 0.03) return { signal: "NEUTRAL", confidence: "LOW", score: 0, price, atr: a5, why: "Market chaos", gatesPassed: 0, gatesTotal: 14, trend: T };
-  const adx1Regime = T["1h"].adx;
+  if (volPct > 0.03) {
+return { signal: "NEUTRAL", confidence: "LOW", score: 0, price, atr: a5, why: "Market in chaos (5m vol >3%)", gatesPassed: 0, gatesTotal: 13, trend: T };
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 🆕 TIC UPGRADE 5: VOLATILITY PERCENTILE FILTER
+// ═══════════════════════════════════════════════════════════════
+const atrHistory = T["1h"].candles.slice(-100).map(c => {
+const tr = Math.max(c.h - c.l, Math.abs(c.h - c.c), Math.abs(c.l - c.c));
+return tr;
+});
+const currentAtr = atrHistory[atrHistory.length - 1];
+const sortedAtr = [...atrHistory].sort((a, b) => a - b);
+const atrPercentile = (sortedAtr.findIndex(a => a >= currentAtr) / sortedAtr.length) * 100;
+
+if (atrPercentile < 20) {
+return { signal: "NEUTRAL", confidence: "LOW", score: 0, price, atr: a5,
+why: `📊 Volatility too low (percentile ${atrPercentile.toFixed(0)}%). Market is dead.`,
+gatesPassed: 0, gatesTotal: 14, trend: T };
+}
+if (atrPercentile > 85) {
+return { signal: "NEUTRAL", confidence: "LOW", score: 0, price, atr: a5,
+why: `🌪️ Volatility too high (percentile ${atrPercentile.toFixed(0)}%). Market is chaotic.`,
+gatesPassed: 0, gatesTotal: 14, trend: T };
+}
+
+const adx1Regime = T["1h"].adx;
   if (adx1Regime == null || adx1Regime < 20) {
     return { signal: "NEUTRAL", confidence: "LOW", score: 0, price, atr: a5, why: "Choppy regime (1h ADX <20)", gatesPassed: 0, gatesTotal: 14, trend: T };
   }
@@ -540,15 +679,18 @@ function signalFrom(candlesByTf, livePrice, meta = null) {
   // 5m trigger
   const pullbackOk = distEma >= pbLow && distEma <= pbHigh && rsi5 != null && rsi5 >= 45 && rsi5 <= 70 && bounced;
   const breakoutOk = (() => {
-    if (t5c.length < 24) return false;
-    for (let i = t5c.length - 4; i < t5c.length - 1; i++) {
-      const hi = Math.max(...t5c.slice(i - 20, i).map(c => c.h));
-      const base = t5c.slice(Math.max(0, i - 72), Math.max(1, i - 6));
-      const baseAvg = base.length ? base.reduce((s, c) => s + c.v, 0) / base.length : t5c[i].v;
-      if (t5c[i].c > hi && baseAvg > 0 && t5c[i].v / baseAvg >= mode.breakoutVol) return true;
-    }
-    return false;
-  })();
+if (t5c.length < 24) return false;
+for (let i = t5c.length - 4; i < t5c.length - 1; i++) {
+const hi = Math.max(...t5c.slice(i - 20, i).map(c => c.h));
+const base = t5c.slice(Math.max(0, i - 72), Math.max(1, i - 6));
+const baseAvg = base.length ? base.reduce((s, c) => s + c.v, 0) / base.length : t5c[i].v;
+const candle = t5c[i];
+const range = candle.h - candle.l;
+const closePct = range > 0 ? (candle.c - candle.l) / range : 0.5;
+if (candle.c > hi && closePct >= 0.7 && baseAvg > 0 && candle.v / baseAvg >= mode.breakoutVol) return true;
+}
+return false;
+})();
 
   // 15m trigger
   const t15c = T["15m"]?.candles || [];
@@ -565,15 +707,18 @@ function signalFrom(candlesByTf, livePrice, meta = null) {
   })();
   const pullback15Ok = distEma15 >= pbLow && distEma15 <= pbHigh && rsi15 != null && rsi15 >= 45 && rsi15 <= 70 && bounced15;
   const breakout15Ok = (() => {
-    if (t15c.length < 24) return false;
-    for (let i = t15c.length - 4; i < t15c.length - 1; i++) {
-      const hi = Math.max(...t15c.slice(i - 20, i).map(c => c.h));
-      const base = t15c.slice(Math.max(0, i - 72), Math.max(1, i - 6));
-      const baseAvg = base.length ? base.reduce((s, c) => s + c.v, 0) / base.length : t15c[i].v;
-      if (t15c[i].c > hi && baseAvg > 0 && t15c[i].v / baseAvg >= mode.breakoutVol) return true;
-    }
-    return false;
-  })();
+if (t15c.length < 24) return false;
+for (let i = t15c.length - 4; i < t15c.length - 1; i++) {
+const hi = Math.max(...t15c.slice(i - 20, i).map(c => c.h));
+const base = t15c.slice(Math.max(0, i - 72), Math.max(1, i - 6));
+const baseAvg = base.length ? base.reduce((s, c) => s + c.v, 0) / base.length : t15c[i].v;
+const candle = t15c[i];
+const range = candle.h - candle.l;
+const closePct = range > 0 ? (candle.c - candle.l) / range : 0.5;
+if (candle.c > hi && closePct >= 0.7 && baseAvg > 0 && candle.v / baseAvg >= mode.breakoutVol) return true;
+}
+return false;
+})();
 
   // 1h trigger
   const t1hc = T["1h"]?.candles || [];
@@ -588,16 +733,19 @@ function signalFrom(candlesByTf, livePrice, meta = null) {
     return false;
   })();
   const pullback1hOk = distEma1h >= pbLow && distEma1h <= pbHigh && rsi1 != null && rsi1 >= 45 && rsi1 <= 70 && bounced1h;
-  const breakout1hOk = (() => {
-    if (t1hc.length < 24) return false;
-    for (let i = t1hc.length - 4; i < t1hc.length - 1; i++) {
-      const hi = Math.max(...t1hc.slice(i - 20, i).map(c => c.h));
-      const base = t1hc.slice(Math.max(0, i - 72), Math.max(1, i - 6));
-      const baseAvg = base.length ? base.reduce((s, c) => s + c.v, 0) / base.length : t1hc[i].v;
-      if (t1hc[i].c > hi && baseAvg > 0 && t1hc[i].v / baseAvg >= mode.breakoutVol) return true;
-    }
-    return false;
-  })();
+ const breakout1hOk = (() => {
+if (t1hc.length < 24) return false;
+for (let i = t1hc.length - 4; i < t1hc.length - 1; i++) {
+const hi = Math.max(...t1hc.slice(i - 20, i).map(c => c.h));
+const base = t1hc.slice(Math.max(0, i - 72), Math.max(1, i - 6));
+const baseAvg = base.length ? base.reduce((s, c) => s + c.v, 0) / base.length : t1hc[i].v;
+const candle = t1hc[i];
+const range = candle.h - candle.l;
+const closePct = range > 0 ? (candle.c - candle.l) / range : 0.5;
+if (candle.c > hi && closePct >= 0.7 && baseAvg > 0 && candle.v / baseAvg >= mode.breakoutVol) return true;
+}
+return false;
+})();
 
   // 4h trigger
   const t4hc = T["4h"]?.candles || [];
@@ -614,15 +762,18 @@ function signalFrom(candlesByTf, livePrice, meta = null) {
   })();
   const pullback4hOk = distEma4h >= pbLow && distEma4h <= pbHigh && rsi4h != null && rsi4h >= 45 && rsi4h <= 70 && bounced4h;
   const breakout4hOk = (() => {
-    if (t4hc.length < 24) return false;
-    for (let i = t4hc.length - 4; i < t4hc.length - 1; i++) {
-      const hi = Math.max(...t4hc.slice(i - 20, i).map(c => c.h));
-      const base = t4hc.slice(Math.max(0, i - 72), Math.max(1, i - 6));
-      const baseAvg = base.length ? base.reduce((s, c) => s + c.v, 0) / base.length : t4hc[i].v;
-      if (t4hc[i].c > hi && baseAvg > 0 && t4hc[i].v / baseAvg >= mode.breakoutVol) return true;
-    }
-    return false;
-  })();
+if (t4hc.length < 24) return false;
+for (let i = t4hc.length - 4; i < t4hc.length - 1; i++) {
+const hi = Math.max(...t4hc.slice(i - 20, i).map(c => c.h));
+const base = t4hc.slice(Math.max(0, i - 72), Math.max(1, i - 6));
+const baseAvg = base.length ? base.reduce((s, c) => s + c.v, 0) / base.length : t4hc[i].v;
+const candle = t4hc[i];
+const range = candle.h - candle.l;
+const closePct = range > 0 ? (candle.c - candle.l) / range : 0.5;
+if (candle.c > hi && closePct >= 0.7 && baseAvg > 0 && candle.v / baseAvg >= mode.breakoutVol) return true;
+}
+return false;
+})();
 
   const trigger_tf = [];
   if (pullbackOk || breakoutOk) trigger_tf.push("5m");
@@ -657,14 +808,15 @@ function signalFrom(candlesByTf, livePrice, meta = null) {
   gates.push({ name: `Score ${mode.scoreBuy}+`, pass: bullScore >= mode.scoreBuy });
   const passed = gates.filter(g => g.pass).length;
 
-  const soft = [
-    T["1d"]?.trend === "UP", adx5 != null && adx5 >= 30, adx1 != null && adx1 >= 20,
-    volR >= 1.4, rsi5 != null && rsi5 >= 55 && rsi5 <= 70,
-    T["1h"].e50 && a5 > 0 && Math.abs(price - T["1h"].e50) / a5 < 2,
-    rsi1 != null && rsi1 >= 45 && rsi1 <= 65,
-    newsBull, fundingContrarian, oiRising,
-    T["1d"]?.e50 && T["4h"].e50 && T["1h"].e50 && T["15m"]?.e50 && T["5m"].e50 && price > T["1d"].e50 && price > T["4h"].e50 && price > T["1h"].e50 && price > T["15m"].e50 && price > T["5m"].e50,
-  ].filter(Boolean).length;
+const soft = [
+T["1d"]?.trend === "UP", adx5 != null && adx5 >= 30, adx1 != null && adx1 >= 20,
+volR >= 1.4, rsi5 != null && rsi5 >= 55 && rsi5 <= 70,
+T["1h"].e50 && a5 > 0 && Math.abs(price - T["1h"].e50) / a5 < 2,
+rsi1 != null && rsi1 >= 45 && rsi1 <= 65,
+newsBull, fundingContrarian, oiRising,
+T["1d"]?.e50 && T["4h"].e50 && T["1h"].e50 && T["15m"]?.e50 && T["5m"].e50 &&
+price > T["1d"].e50 && price > T["4h"].e50 && price > T["1h"].e50 && price > T["15m"].e50 && price > T["5m"].e50,
+].filter(Boolean).length + fvgBonus; // 🆕 Add FVG bonus
 
   const conflicts = [];
   const whaleBiasSell = window.whaleBias && window.whaleBias[meta?.coin];
@@ -680,7 +832,44 @@ function signalFrom(candlesByTf, livePrice, meta = null) {
   if (tfT.length >= 2 && new Set(tfT).size >= 2) conflicts.push("timeframes disagree");
 
   const allPass = passed === gates.length;
-  if (allPass && conflicts.length <= mode.conflictBuy && soft >= mode.softBuy) {
+// ═══════════════════════════════════════════════════════════════
+// 🆕 TIC UPGRADE 6: CONFLUENCE SCORING (TIC-STYLE WEIGHTED SYSTEM)
+// ═══════════════════════════════════════════════════════════════
+let confluenceScore = 0;
+const maxConfluence = 100;
+
+if (T["4h"]?.trend === "UP") confluenceScore += 15;
+if (T["1h"]?.trend === "UP") confluenceScore += 10;
+if (T["15m"]?.trend === "UP") confluenceScore += 5;
+
+if (volR >= 1.5) confluenceScore += 15;
+else if (volR >= 1.2) confluenceScore += 10;
+else if (volR >= 1.0) confluenceScore += 5;
+
+if (momentumOk) confluenceScore += 10;
+
+if (rsi5 >= 45 && rsi5 <= 65) confluenceScore += 10;
+else if (rsi5 >= 40 && rsi5 <= 70) confluenceScore += 5;
+
+const btcData = STATE.coins["BTC"];
+if (btcData?.trend?.["1h"]?.trend === "UP") confluenceScore += 5;
+
+if (trigger_tf.length >= 3) confluenceScore += 15;
+else if (trigger_tf.length >= 2) confluenceScore += 10;
+else if (trigger_tf.length >= 1) confluenceScore += 5;
+
+if (bullScore >= 85) confluenceScore += 10;
+else if (bullScore >= 75) confluenceScore += 5;
+
+if (newsBull) confluenceScore += 5;
+
+if (atBullishFVG) confluenceScore += 5;
+
+if (structureConfirm) confluenceScore += 5;
+
+const confluencePct = (confluenceScore / maxConfluence * 100).toFixed(0);
+
+if (allPass && conflicts.length <= mode.conflictBuy && soft >= mode.softBuy && window._rejectionLong === true) {
     let stopAtr, stopCandles;
     if (highest_tf === "4h") { stopAtr = T["4h"]?.atr || a5 * 12; stopCandles = T["4h"]?.candles || []; }
     else if (highest_tf === "1h") { stopAtr = T["1h"]?.atr || a5 * 3; stopCandles = T["1h"]?.candles || []; }
@@ -694,10 +883,14 @@ function signalFrom(candlesByTf, livePrice, meta = null) {
     const clampedDist = Math.max(minStopDist, Math.min(stopDist, maxStopDist));
     let stop = price - clampedDist;
     const risk = price - stop;
-    const tier = soft >= mode.softBuy + 3 ? "CERTAIN" : "CONFIDENT";
+   // 🆕 TIC UPGRADE 6: Confluence-based tier
+let tier;
+if (confluenceScore >= 75) tier = "CERTAIN";
+else if (confluenceScore >= 55) tier = "CONFIDENT";
+else tier = "WAIT";
     const tp1Mult = tier === "CERTAIN" ? 1.2 : 1.0;
     const tp2Mult = tier === "CERTAIN" ? 3.5 : 2.5;
-    return { signal: "BUY", setup: pullbackOk ? "PULLBACK" : "BREAKOUT", confidence: tier, score: bullScore, price, entry: price, stop, tp1: price + tp1Mult * risk, tp2: price + tp2Mult * risk, atr: a5, why: "4h + 1h + 15m up. Pullback with volume.", gatesPassed: passed, gatesTotal: gates.length, soft, trend: T, trigger_tf: trigger_tf_str, highest_tf };
+   return { signal: "BUY", setup, confidence: tier, score: bullScore, price, entry: price, stop, tp1: price + (confluenceScore >= 75 ? 1.2 : 1.0) * risk, tp2: price + (confluenceScore >= 75 ? 3.5 : 2.5) * risk, atr: a5, why: "4h + 1h + 15m up. Pullback to EMA with volume.", gatesPassed: passed, gatesTotal: gates.length, soft, trend: T, trigger_tf: trigger_tf_str, highest_tf, confluenceScore, maxConfluence, confluencePct };
   }
   if (bullScore >= mode.scoreWait && passed >= gates.length - mode.waitGatesMissing && conflicts.length <= mode.conflictBuy) {
     const failed = gates.filter(g => !g.pass).map(g => g.name);
