@@ -13,6 +13,7 @@ function computeLeverage(mode, entry, stop) {
 }
 
 async function runAutotradeForUser(user, signals) {
+  console.log(`👤 Processing user ${user.uid} (mode: ${user.mode}, margin: $${user.auto_margin})`);
   const trades = await getUserTrades(user.uid);
   const openTrades = trades.filter(t => !t.closed_at);
   const openCoins = new Set(openTrades.map(t => t.coin));
@@ -50,29 +51,50 @@ async function runAutotradeForUser(user, signals) {
     }
   }
   
-  // 2. Open new trades from signals
+    // ═══ 2. OPEN NEW TRADES FROM SIGNALS ═══
   const candidates = Object.values(signals.coins).filter(s =>
     (s.signal === "BUY" || s.signal === "SELL") &&
     (s.confidence === "CERTAIN" || s.confidence === "CONFIDENT")
   );
   
+  console.log(`  📊 User ${user.uid.slice(0,8)}: ${candidates.length} candidates from signals`);
+  
   let opened = 0;
   for (const sig of candidates) {
-    if (opened >= 3) break; // cap new trades per cycle
+    if (opened >= 3) break;
     if (openCoins.has(sig.coin)) continue;
     
     const side = sig.signal === "BUY" ? "LONG" : "SHORT";
     const live = sig.price;
     const stop = sig.stop;
-    if (!live || !stop) continue;
+    
+    if (!live || !stop) {
+      console.log(`  ⚠️ ${sig.coin}: missing live/stop`);
+      continue;
+    }
     
     const stopDistPct = Math.abs(live - stop) / live * 100;
-    if (stopDistPct > (mode.autoMaxStopPct || 6)) continue;
-    if (stopDistPct < 0.4) continue;
+    const maxStop = mode.autoMaxStopPct || 6;
+    if (stopDistPct > maxStop) {
+      console.log(`  ⚠️ ${sig.coin}: stop ${stopDistPct.toFixed(2)}% > max ${maxStop}%`);
+      continue;
+    }
+    if (stopDistPct < 0.4) {
+      console.log(`  ⚠️ ${sig.coin}: stop too tight ${stopDistPct.toFixed(2)}%`);
+      continue;
+    }
+    
+    const rr = Math.abs(sig.tp2 - live) / Math.abs(live - stop);
+    if (rr < 1.2) {
+      console.log(`  ⚠️ ${sig.coin}: R:R ${rr.toFixed(2)} < 1.2`);
+      continue;
+    }
     
     const lev = computeLeverage(mode, live, stop);
     const margin = user.auto_margin || 50;
     const notional = Math.max(11, margin * lev);
+    
+    console.log(`  ✅ Opening ${side} ${sig.coin} @ ${live.toFixed(4)} | lev ${lev}x | ${sig.confidence}`);
     
     await createTrade(user.uid, {
       id: `cron_${Date.now()}_${Math.random().toString(36).slice(2,6)}`,
@@ -103,12 +125,10 @@ async function runAutotradeForUser(user, signals) {
       setup_at_open: sig.setup || "",
     });
     opened++;
-    console.log(`  ✅ ${side} ${sig.coin} @ ${live.toFixed(4)} (${sig.confidence})`);
   }
   
   return opened;
 }
-
 // ═══ MAIN ═══
 async function main() {
   console.log("⏰ Scan started:", new Date().toISOString());
